@@ -1,17 +1,18 @@
-from datasette import hookimpl
-import sqlite_utils
-import json
-from datasette_enrichments import Enrichment
-import re2
+from __future__ import annotations
 
-from typing import List, TYPE_CHECKING
+import json
+from itertools import islice
+from typing import TYPE_CHECKING
+
+import re2
+import sqlite_utils
+from datasette import hookimpl
+from datasette_enrichments import Enrichment
+from wtforms import Form, SelectField, StringField, TextAreaField
+from wtforms.validators import DataRequired, ValidationError
 
 if TYPE_CHECKING:
-    from datasette.app import Datasette
     from datasette.database import Database
-
-from wtforms import SelectField, Form, TextAreaField, StringField
-from wtforms.validators import DataRequired, ValidationError
 
 
 @hookimpl
@@ -19,11 +20,40 @@ def register_enrichments(datasette):
     return [Re2Enrichment()]
 
 
-_re_named_group = re2.compile(r"\(\?P<\w+>")
+def _compile(pattern, mode):
+    options = re2.Options()
+    options.log_errors = False
+    try:
+        regex = re2.compile(pattern, options=options)
+    except re2.error as ex:
+        message = ex.args[0]
+        if isinstance(message, bytes):
+            message = message.decode("utf-8", "replace")
+        raise ValueError(f"Invalid regular expression: {message}") from ex
+    if mode == "single" and not regex.groups:
+        raise ValueError(
+            "Add a capture group. Put parentheses around the part to extract, e.g. (abc)."
+        )
+    if mode == "multi" and not regex.groupindex:
+        raise ValueError("Regular expression must contain named capture groups.")
+    return regex
 
 
-def has_named_groups(pattern_string):
-    return _re_named_group.search(pattern_string) is not None
+def _values(regex, config, text, output):
+    """Return the column updates for one row, or an empty dict for no match."""
+    mode = config["mode"]
+    if mode == "replace":
+        return {output: regex.sub(config["replacement"], text)}
+    if mode == "json":
+        if regex.groupindex:
+            matches = [match.groupdict() for match in regex.finditer(text)]
+        else:
+            matches = regex.findall(text)
+        return {output: json.dumps(matches)} if matches else {}
+    match = regex.search(text)
+    if match is None:
+        return {}
+    return match.groupdict() if mode == "multi" else {output: match.group(1)}
 
 
 class Re2Enrichment(Enrichment):
@@ -31,7 +61,7 @@ class Re2Enrichment(Enrichment):
     slug = "re2"
     description = "Run search-and-replace or extract data into new columns using regular expressions"
 
-    async def get_config_form(self, db: "Database", table: str):
+    async def get_config_form(self, db: Database, table: str):
         columns = await db.table_columns(table)
 
         class ConfigForm(Form):
@@ -70,12 +100,11 @@ class Re2Enrichment(Enrichment):
                 if form.mode.data in ("single", "json") and not field.data:
                     raise ValidationError("A single output column is required.")
 
-            # If mode is "multi" confirm regex has named capture groups
             def validate_regex(form, field):
-                if form.mode.data == "multi" and not has_named_groups(field.data):
-                    raise ValidationError(
-                        "Regular expression must contain named capture groups."
-                    )
+                try:
+                    _compile(field.data, form.mode.data)
+                except ValueError as ex:
+                    raise ValidationError(str(ex)) from ex
 
             # if mode is "replace" confirm replacement is set
             def validate_replacement(form, field):
@@ -84,63 +113,77 @@ class Re2Enrichment(Enrichment):
 
         return ConfigForm
 
+    async def preview_batch(self, rows, config):
+        from datasette_enrichments import Preview
+
+        pattern = config.get("regex")
+        mode = config.get("mode")
+        source = config.get("source_column")
+        if not pattern or not mode or not source:
+            return None
+        if len(pattern) > 1024:
+            raise ValueError("Preview supports patterns up to 1,024 characters.")
+        regex = _compile(pattern, mode)
+        if regex.groups > 16 or regex.programsize > 4096:
+            raise ValueError("This pattern is too complex for a live preview.")
+        if mode == "replace":
+            if not config.get("replacement"):
+                return None
+            if len(config["replacement"]) > 256:
+                raise ValueError("Preview supports replacements up to 256 characters.")
+
+        output = config.get("single_column") or "Result"
+        names = list(regex.groupindex) if mode == "multi" else [output]
+        preview = Preview(columns=[source, *names], rows=[])
+        skipped = 0
+        for index, row in enumerate(rows, 1):
+            text = row[source]
+            values = {}
+            if not isinstance(text, str):
+                preview.errors[index] = "The source value must be text."
+                if isinstance(text, dict):
+                    text = "(binary)" if text.get("$base64") else "(non-text)"
+            elif len(text) > 4096:
+                preview.errors[index] = (
+                    "Preview supports up to 4,096 characters per value."
+                )
+            # Check the match count before building JSON or expanding references.
+            elif (
+                mode in ("json", "replace")
+                and next(islice(regex.finditer(text), 64, None), None) is not None
+            ):
+                preview.errors[index] = "Preview supports up to 64 matches per value."
+            else:
+                try:
+                    values = _values(regex, config, text, output)
+                except (IndexError, ValueError) as ex:
+                    raise ValueError(f"Invalid replacement: {ex}") from ex
+                if not values:
+                    skipped += 1
+            preview.rows.append([text, *(values.get(name) for name in names)])
+        if skipped:
+            preview.summary = (
+                f"No match in {skipped} of {len(rows)} rows. Those rows stay unchanged."
+            )
+        return preview
+
     async def enrich_batch(
         self,
-        db: "Database",
+        db: Database,
         table: str,
-        rows: List[dict],
-        pks: List[str],
+        rows: list[dict],
+        pks: list[str],
         config: dict,
     ):
-        pattern = config["regex"]
-        re = re2.compile(pattern)
-        source_column = config["source_column"]
-        single_column = config["single_column"]
-
-        if not single_column and config["mode"] == "replace":
-            single_column = source_column
-
-        if not pks:
-            pks = ["rowid"]
-
-        is_named_groups = has_named_groups(pattern)
-
+        regex = _compile(config["regex"], config["mode"])
+        source = config["source_column"]
+        output = config.get("single_column") or source
+        pks = pks or ["rowid"]
         to_update = []
-
-        if config["mode"] == "multi":
-            for row in rows:
-                ids = [row[pk] for pk in pks]
-                match = re.search(row[source_column])
-                if match is not None:
-                    to_update.append((ids, match.groupdict()))
-        elif config["mode"] == "single":
-            for row in rows:
-                match = re.search(row[source_column])
-                if match is not None:
-                    ids = [row[pk] for pk in pks]
-                    to_update.append((ids, {single_column: match.group(1)}))
-        elif config["mode"] == "json":
-            for row in rows:
-                if is_named_groups:
-                    matches = [m.groupdict() for m in re.finditer(row[source_column])]
-                else:
-                    matches = list(re.findall(row[source_column]))
-                if matches:
-                    ids = [row[pk] for pk in pks]
-                    to_update.append((ids, {single_column: json.dumps(matches)}))
-        elif config["mode"] == "replace":
-            for row in rows:
-                ids = [row[pk] for pk in pks]
-                to_update.append(
-                    (
-                        ids,
-                        {
-                            single_column: re.sub(
-                                config["replacement"], row[source_column]
-                            )
-                        },
-                    )
-                )
+        for row in rows:
+            values = _values(regex, config, row[source], output)
+            if values:
+                to_update.append(([row[pk] for pk in pks], values))
 
         if to_update:
 

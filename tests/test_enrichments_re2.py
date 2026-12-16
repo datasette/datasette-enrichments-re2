@@ -1,28 +1,46 @@
-from datasette.app import Datasette
-from datasette_enrichments.utils import wait_for_job
-import pytest
-
 import sqlite3
 
+import pytest
+import pytest_asyncio
+from datasette.app import Datasette
+from datasette_enrichments import Enrichment
+from datasette_enrichments.utils import wait_for_job
 
-@pytest.fixture
-def datasette(tmpdir):
+URL = "/-/enrich/demo/news/re2"
+PREVIEW = URL + "/-/preview"
+HAS_PREVIEW = hasattr(Enrichment, "preview_batch")
+shared_preview = pytest.mark.skipif(not HAS_PREVIEW, reason="Requires shared previews")
+
+
+@pytest_asyncio.fixture
+async def datasette(tmpdir):
     db_path = tmpdir / "demo.db"
     db = sqlite3.connect(str(db_path))
     with db:
         db.execute("create table news (body text)")
         for text in ("example a", "example b", "example c"):
             db.execute("insert into news (body) values (?)", [text])
-    return Datasette([db_path])
+    db.close()
+    ds = Datasette([str(db_path)])
+    ds.root_enabled = True
+    await ds.invoke_startup()
+    await ds.refresh_schemas()
+    yield ds
+    if hasattr(ds, "close"):
+        ds.close()
+    else:
+        ds.get_database("demo").close()
 
 
-async def _cookies(datasette):
+async def _post(datasette, data, url=URL):
     cookies = {"ds_actor": datasette.sign({"a": {"id": "root"}}, "actor")}
-    csrftoken = (
-        await datasette.client.get("/-/enrich/demo/news/re2", cookies=cookies)
-    ).cookies["ds_csrftoken"]
-    cookies["ds_csrftoken"] = csrftoken
-    return cookies
+    # Datasette 0.65 uses a form token. The 1.0 test client handles CSRF.
+    page = await datasette.client.get(URL, cookies=cookies)
+    assert page.status_code == 200
+    if "ds_csrftoken" in page.cookies:
+        cookies["ds_csrftoken"] = page.cookies["ds_csrftoken"]
+        data = {**data, "csrftoken": cookies["ds_csrftoken"]}
+    return await datasette.client.post(url, data=data, cookies=cookies)
 
 
 @pytest.mark.asyncio
@@ -102,13 +120,24 @@ async def _cookies(datasette):
     ),
 )
 async def test_re2(datasette: Datasette, post: dict, expected: list):
-    cookies = await _cookies(datasette)
-    post["csrftoken"] = cookies["ds_csrftoken"]
-    response = await datasette.client.post(
-        "/-/enrich/demo/news/re2",
-        data=post,
-        cookies=cookies,
-    )
+    if HAS_PREVIEW:
+        response = await _post(datasette, post, PREVIEW)
+        assert response.status_code == 200, response.text
+        preview = response.json()
+        assert not preview["errors"]
+        assert preview["columns"][0] == "body"
+        assert len(preview["rows"]) == len(expected)
+        for i, row in enumerate(preview["rows"]):
+            assert row[0] == f"example {'abc'[i]}"
+            if post["mode"] == "replace":
+                assert row[1:] == [expected[i]["body"]]
+            else:
+                assert row[1:] == [expected[i][name] for name in preview["columns"][1:]]
+        db = datasette.get_database("demo")
+        assert await db.table_columns("news") == ["body"]
+        assert not await db.table_exists("_enrichment_jobs")
+
+    response = await _post(datasette, post)
     assert response.status_code == 302
     job_id = response.headers["Location"].split("=")[-1]
     await wait_for_job(datasette, job_id, database="demo", timeout=1)
@@ -121,3 +150,63 @@ async def test_re2(datasette: Datasette, post: dict, expected: list):
     results = await db.execute("select * from news order by body")
     rows = [dict(r) for r in results.rows]
     assert rows == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode,pattern,error",
+    [
+        ("single", "(", "Invalid regular expression"),
+        ("single", "example", "Add a capture group"),
+        ("multi", "(example)", "named capture groups"),
+    ],
+)
+async def test_invalid_pattern(datasette, mode, pattern, error):
+    data = {
+        "source_column": "body",
+        "mode": mode,
+        "regex": pattern,
+        "single_column": "out",
+    }
+    if HAS_PREVIEW:
+        response = await _post(datasette, data, PREVIEW)
+        assert response.status_code == 400
+        assert error in response.json()["error"]
+    response = await _post(datasette, data)
+    assert response.status_code == 200
+    assert error in response.text
+    assert not await datasette.get_database("demo").table_exists("_enrichment_jobs")
+
+
+@shared_preview
+@pytest.mark.asyncio
+async def test_preview_bounds_and_no_match(datasette):
+    db = datasette.get_database("demo")
+    await db.execute_write_many(
+        "insert into news (body) values (?)",
+        [("a" * 65,), ("a" * 4097,), (None,), (b"\xff",)],
+    )
+    data = {"source_column": "body", "mode": "json", "regex": "z"}
+    response = await _post(datasette, data, PREVIEW + "?rowid=1")
+    assert response.json()["rows"] == [["example a", None]]
+    assert "No match" in response.json()["summary"]
+    response = await _post(datasette, {**data, "regex": "a"}, PREVIEW + "?rowid__gt=3")
+    errors = response.json()["errors"]
+    assert "64 matches" in errors["1"]
+    assert "4,096" in errors["2"]
+    assert "text" in errors["3"]
+    assert "text" in errors["4"]
+    assert response.json()["rows"][3][0] == "(binary)"
+    assert not await db.table_exists("_enrichment_jobs")
+
+
+@shared_preview
+@pytest.mark.asyncio
+async def test_preview_while_editing(datasette):
+    data = {"source_column": "body", "mode": "replace", "regex": ""}
+    response = await _post(datasette, data, PREVIEW)
+    assert response.status_code == 200 and response.json() is None
+    data.update(regex="example", replacement=r"\1")
+    response = await _post(datasette, data, PREVIEW)
+    assert response.status_code == 400
+    assert "Invalid replacement" in response.json()["error"]
