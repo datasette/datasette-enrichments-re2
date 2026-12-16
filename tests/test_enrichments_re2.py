@@ -1,10 +1,13 @@
 import sqlite3
+from unittest.mock import Mock
 
 import pytest
 import pytest_asyncio
 from datasette.app import Datasette
 from datasette_enrichments import Enrichment
 from datasette_enrichments.utils import wait_for_job
+
+from datasette_enrichments_re2 import Re2Enrichment
 
 URL = "/-/enrich/demo/news/re2"
 PREVIEW = URL + "/-/preview"
@@ -210,3 +213,38 @@ async def test_preview_while_editing(datasette):
     response = await _post(datasette, data, PREVIEW)
     assert response.status_code == 400
     assert "Invalid replacement" in response.json()["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode,pattern,expected",
+    [
+        ("single", "example (.)", "Captured result = a"),
+        (
+            "multi",
+            "(?P<example>example) (?P<letter>.)",
+            "Captured example = example, letter = a",
+        ),
+        ("replace", "example", "1 replacement in result"),
+        ("replace", "missing", "No match, original text saved in result"),
+        ("json", "a", "Saved 2 matches in result"),
+        ("single", "missing (.)", "No match"),
+        ("single", "(.*)", "Captured result = (entire input)"),
+        ("single", "example a(.*)", "Captured result = " + "x" * 32 + "…"),
+    ],
+)
+async def test_activity(datasette, monkeypatch, mode, pattern, expected):
+    activity = Mock()
+    monkeypatch.setattr(Re2Enrichment, "activity", activity, raising=False)
+    row = {"rowid": 1, "body": "example a" + "x" * 100}
+    config = {
+        "source_column": "body",
+        "mode": mode,
+        "regex": pattern,
+        "replacement": "replaced",
+        "single_column": "result",
+    }
+    await Re2Enrichment().enrich_batch(
+        datasette.get_database("demo"), "news", [row], ["rowid"], config
+    )
+    activity.assert_called_once_with(row, expected)

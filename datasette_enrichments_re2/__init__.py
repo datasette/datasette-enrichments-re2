@@ -40,20 +40,51 @@ def _compile(pattern, mode):
 
 
 def _values(regex, config, text, output):
-    """Return the column updates for one row, or an empty dict for no match."""
+    """Return the column updates and match count without scanning the text twice."""
     mode = config["mode"]
     if mode == "replace":
-        return {output: regex.sub(config["replacement"], text)}
+        result, count = regex.subn(config["replacement"], text)
+        return {output: result}, count
     if mode == "json":
         if regex.groupindex:
             matches = [match.groupdict() for match in regex.finditer(text)]
         else:
             matches = regex.findall(text)
-        return {output: json.dumps(matches)} if matches else {}
+        return ({output: json.dumps(matches)} if matches else {}), len(matches)
     match = regex.search(text)
     if match is None:
-        return {}
-    return match.groupdict() if mode == "multi" else {output: match.group(1)}
+        return {}, 0
+    values = match.groupdict() if mode == "multi" else {output: match.group(1)}
+    return values, 1
+
+
+def _clip(text):
+    return str(text[:32]).replace("\n", " ").replace("\r", " ") + (
+        "…" if len(text) > 32 else ""
+    )
+
+
+def _outcome(mode, values, count, text):
+    if mode == "replace":
+        column = _clip(next(iter(values)))
+        if not count:
+            return f"No match, original text saved in {column}"
+        return f"{count} replacement{'s' if count != 1 else ''} in {column}"
+    if not count:
+        return "No match"
+    if mode == "json":
+        return f"Saved {count} match{'es' if count != 1 else ''} in {_clip(next(iter(values)))}"
+
+    captures = []
+    for column, value in islice(values.items(), 2):
+        if value is None:
+            result = "NULL"
+        elif value == text:
+            result = "(entire input)"
+        else:
+            result = _clip(value) or '""'
+        captures.append(f"{_clip(column)} = {result}")
+    return "Captured " + ", ".join(captures) + ("…" if len(values) > 2 else "")
 
 
 class Re2Enrichment(Enrichment):
@@ -155,7 +186,7 @@ class Re2Enrichment(Enrichment):
                 preview.errors[index] = "Preview supports up to 64 matches per value."
             else:
                 try:
-                    values = _values(regex, config, text, output)
+                    values, _ = _values(regex, config, text, output)
                 except (IndexError, ValueError) as ex:
                     raise ValueError(f"Invalid replacement: {ex}") from ex
                 if not values:
@@ -175,13 +206,19 @@ class Re2Enrichment(Enrichment):
         pks: list[str],
         config: dict,
     ):
+        activity = getattr(self, "activity", None)
         regex = _compile(config["regex"], config["mode"])
         source = config["source_column"]
         output = config.get("single_column") or source
         pks = pks or ["rowid"]
         to_update = []
+        events = []
         for row in rows:
-            values = _values(regex, config, row[source], output)
+            values, count = _values(regex, config, row[source], output)
+            if activity:
+                events.append(
+                    (row, _outcome(config["mode"], values, count, row[source]))
+                )
             if values:
                 to_update.append(([row[pk] for pk in pks], values))
 
@@ -193,3 +230,5 @@ class Re2Enrichment(Enrichment):
                     db[table].update(ids, values, alter=True)
 
             await db.execute_write_fn(fn, block=True)
+        for row, message in events:
+            activity(row, message)
