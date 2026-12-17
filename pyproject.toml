@@ -12,7 +12,7 @@ classifiers=[
 requires-python = ">=3.11"
 dependencies = [
     "datasette",
-    "datasette-enrichments>=0.2",
+    "datasette-enrichments>=0.7a0",
     "google-re2; sys_platform != 'emscripten'",
     "re2-pyodide; sys_platform == 'emscripten'",
     "sqlite-utils",
