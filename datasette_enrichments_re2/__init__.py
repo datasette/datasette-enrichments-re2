@@ -92,6 +92,13 @@ class Re2Enrichment(Enrichment):
     slug = "re2"
     description = "Run search-and-replace or extract data into new columns using regular expressions"
 
+    agent_docs = (
+        "For mode=single, set single_column and include a capture group in regex. "
+        "Only the first group is saved. For example, ^([A-Za-z]+) extracts TID from TID-001. "
+        "For mode=multi, use named capture groups such as ^(?P<prefix>[A-Za-z]+)-(?P<code>[0-9]+)$. "
+        "Each group name becomes an output column."
+    )
+
     async def get_config_form(self, db: Database, table: str):
         columns = await db.table_columns(table)
 
